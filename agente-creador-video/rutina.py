@@ -226,7 +226,7 @@ class Medidor:
             log(f"  aviso: UTMOS no disponible ({e}); la naturalidad no se medirá")
             self.utmos = None
 
-    def medir(self, ruta: Path, texto_voz: str) -> dict:
+    def medir(self, ruta: Path, texto_voz: str, texto_escrito: str = "") -> dict:
         import numpy as np
         from preparar_dataset import similitud
 
@@ -241,7 +241,9 @@ class Medidor:
             with torch.no_grad():
                 naturalidad = round(float(self.utmos.score(torch.tensor(y).unsqueeze(0)).item()), 2)
         tono, dinamica = _energia(ruta)
-        return {"inteligibilidad": round(similitud(texto_voz, oido), 3), "parecido": round(parecido, 3),
+        # Whisper puede escribir «C&M Labs» o «Ce y Eme Labs»: se compara con las dos formas y vale la mejor.
+        intelig = max(similitud(texto_voz, oido), similitud(texto_escrito, oido) if texto_escrito else 0.0)
+        return {"inteligibilidad": round(intelig, 3), "parecido": round(parecido, 3),
                 "naturalidad": naturalidad, "tono": tono, "dinamica": dinamica, "oido": oido}
 
 
@@ -373,7 +375,7 @@ def producir(enc: dict, referencia: Path, trabajo: Path, tomas: int, notas: list
     medidor = Medidor(referencia)
     elegidas, metricas = {}, {}
     for clave, rutas in tomas_por_bloque.items():
-        mediciones = {r: medidor.medir(r, voz[clave]) for r in rutas}
+        mediciones = {r: medidor.medir(r, voz[clave], pantalla[clave]) for r in rutas}
         ruta, m, nota = elegir(mediciones)
         elegidas[clave], metricas[clave] = ruta, m
         log(f"  {clave}: {ruta.stem} · intelig. {m['inteligibilidad']:.0%} · parecido {m['parecido']:.3f} · "
