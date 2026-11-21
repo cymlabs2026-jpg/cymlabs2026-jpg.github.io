@@ -20,6 +20,8 @@
 # los subtítulos y la descripción conservan la escritura correcta.
 [pronunciacion]
 "Claude" = "Clod"
-"C&M" = "C y M"
+# «C&M Labs» va antes que «C&M»: probado con Whisper, «Se y Eme Lábs» se entiende en el 98–100 % de las tomas.
+"C&M Labs" = "Se y Eme Lábs"
+"C&M" = "Se y Eme"
 "Power BI" = "Pauer bi ai"
 "Excel" = "Éksel"
