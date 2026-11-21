@@ -46,7 +46,9 @@ UMBRAL_INTELIGIBILIDAD = 0.95
 UMBRAL_PARECIDO = 0.92               # medido contra la referencia (las tomas del video 01 dieron 0,93–0,96)
 LUFS_OBJETIVO = -16.0
 RAMA_RESULTADOS = "claude/resultados"   # las tareas programadas solo pueden subir a ramas claude/
-MAX_LETRAS_TOMA = 280                # bloques más largos se generan por frases y se unen
+MAX_LETRAS_TOMA = 280
+TOMAS_EXTRA = 3                      # tomas nuevas por ronda para un bloque que no llega a los mínimos
+MAX_RONDAS_EXTRA = 2                 # como mucho 3 + 3 + 3 = 9 tomas por bloque                # bloques más largos se generan por frases y se unen
 
 FORMATOS = {
     # ancho, alto, escala del diseño, franja libre abajo (px), tamaño y margen de subtítulos
@@ -68,6 +70,24 @@ class ErrorEncargo(ValueError):
 
 # ---------------------------------------------------------------- encargo
 
+def interpretar_formato(texto: str) -> str:
+    """Acepta «horizontal», «16:9», «horizontal_1920x1080», «1080x1920», «vertical-9:16», etc."""
+    t = texto.strip().lower()
+    if t in FORMATOS or t in ALIAS_FORMATO:
+        return ALIAS_FORMATO.get(t, t)
+    for nombre in FORMATOS:
+        if nombre in t:
+            return nombre
+    for alias, nombre in ALIAS_FORMATO.items():
+        if alias in t:
+            return nombre
+    m = re.search(r"(\d{3,4})\s*[x×]\s*(\d{3,4})", t)
+    if m:
+        ancho, alto = int(m.group(1)), int(m.group(2))
+        return "horizontal" if ancho > alto * 1.1 else "vertical" if alto > ancho * 1.1 else "cuadrado"
+    return t
+
+
 def validar(encargo: dict) -> dict:
     """Revisa el encargo y devuelve una versión normalizada."""
     if not isinstance(encargo, dict):
@@ -86,8 +106,7 @@ def validar(encargo: dict) -> dict:
         if not isinstance(b, dict) or not str(b.get("locucion", "")).strip():
             raise ErrorEncargo(f"el bloque {i} no tiene locucion")
         normales.append({"locucion": " ".join(str(b["locucion"]).split()), "pantalla": b.get("pantalla")})
-    formato = str(encargo.get("formato") or "horizontal").strip().lower()
-    formato = ALIAS_FORMATO.get(formato, formato)
+    formato = interpretar_formato(str(encargo.get("formato") or "horizontal"))
     if formato not in FORMATOS:
         raise ErrorEncargo(f"formato «{encargo.get('formato')}» no soportado (usa horizontal, vertical o cuadrado)")
     cierre = encargo.get("cierre") or {}
@@ -166,31 +185,34 @@ def partir_frases(texto: str, maximo: int = MAX_LETRAS_TOMA) -> list[str]:
 
 # ---------------------------------------------------------------- voz
 
-def generar_tomas(textos: dict[str, str], referencia: Path, carpeta: Path, tomas: int) -> dict[str, list[Path]]:
-    import torch
-    import torchaudio
-    from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+class Voz:
+    """Chatterbox cargado una sola vez: genera las tomas iniciales y, si hace falta, tomas extra."""
 
-    carpeta.mkdir(parents=True, exist_ok=True)
-    modelo = ChatterboxMultilingualTTS.from_pretrained(device="cpu")
-    sr = modelo.sr
-    salida: dict[str, list[Path]] = {}
-    for n, (clave, texto) in enumerate(textos.items()):
-        salida[clave] = []
-        for t in range(1, tomas + 1):
-            torch.manual_seed(1000 * t + n)
-            trozos = []
-            for frase in partir_frases(texto):
-                wav = modelo.generate(frase, language_id="es", audio_prompt_path=str(referencia),
-                                      exaggeration=EXAGERACION, cfg_weight=CFG)
-                trozos += [wav, torch.zeros(1, int(0.22 * sr))]
-            ruta = carpeta / f"{clave}_t{t}.wav"
-            torchaudio.save(str(ruta), torch.cat(trozos[:-1], dim=1), sr)
-            salida[clave].append(ruta)
-            log(f"  voz {clave} toma {t}/{tomas} lista")
-    del modelo
-    gc.collect()
-    return salida
+    def __init__(self, referencia: Path, carpeta: Path):
+        from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+
+        self.referencia, self.carpeta = referencia, carpeta
+        carpeta.mkdir(parents=True, exist_ok=True)
+        self.modelo = ChatterboxMultilingualTTS.from_pretrained(device="cpu")
+
+    def toma(self, clave: str, n: int, texto: str, t: int) -> Path:
+        import torch
+        import torchaudio
+
+        torch.manual_seed(1000 * t + n)   # semilla fija: el mismo encargo da las mismas tomas
+        sr, trozos = self.modelo.sr, []
+        for frase in partir_frases(texto):
+            wav = self.modelo.generate(frase, language_id="es", audio_prompt_path=str(self.referencia),
+                                       exaggeration=EXAGERACION, cfg_weight=CFG)
+            trozos += [wav, torch.zeros(1, int(0.22 * sr))]
+        ruta = self.carpeta / f"{clave}_t{t}.wav"
+        torchaudio.save(str(ruta), torch.cat(trozos[:-1], dim=1), sr)
+        log(f"  voz {clave} toma {t} lista")
+        return ruta
+
+    def cerrar(self) -> None:
+        del self.modelo
+        gc.collect()
 
 
 def _energia(ruta: Path) -> tuple[float, float]:
@@ -247,8 +269,27 @@ class Medidor:
                 "naturalidad": naturalidad, "tono": tono, "dinamica": dinamica, "oido": oido}
 
 
+def fallas_minimas(m: dict) -> list[str]:
+    """Los mínimos obligatorios que no cumple una toma, con su valor."""
+    fallas = []
+    if m["inteligibilidad"] < UMBRAL_INTELIGIBILIDAD:
+        fallas.append(f"inteligibilidad {m['inteligibilidad']:.3f} < {UMBRAL_INTELIGIBILIDAD}")
+    if m["parecido"] < UMBRAL_PARECIDO:
+        fallas.append(f"parecido de voz {m['parecido']:.3f} < {UMBRAL_PARECIDO}")
+    return fallas
+
+
+def fallas_energia(m: dict) -> list[str]:
+    fallas = []
+    if m["tono"] < 8:
+        fallas.append(f"variación de tono {m['tono']} st < 8")
+    if m["dinamica"] < 10:
+        fallas.append(f"dinámica {m['dinamica']} dB < 10")
+    return fallas
+
+
 def elegir(mediciones: dict[Path, dict]) -> tuple[Path, dict, str]:
-    """Mismo criterio que voz_propia/clon/elegir_clon.py."""
+    """Mismo criterio que voz_propia/clon/elegir_clon.py. La nota dice exactamente qué mínimo falla."""
     nat = lambda m: m["naturalidad"] if m["naturalidad"] is not None else 0
     basicas = {r: m for r, m in mediciones.items()
                if m["inteligibilidad"] >= UMBRAL_INTELIGIBILIDAD and m["parecido"] >= UMBRAL_PARECIDO}
@@ -258,9 +299,11 @@ def elegir(mediciones: dict[Path, dict]) -> tuple[Path, dict, str]:
         return r, m, "cumple todo"
     if basicas:
         r, m = max(basicas.items(), key=lambda kv: kv[1]["tono"] + kv[1]["dinamica"] / 2)
-        return r, m, "energía algo baja"
-    r, m = max(mediciones.items(), key=lambda kv: kv[1]["inteligibilidad"] + kv[1]["parecido"])
-    return r, m, "no cumple los mínimos"
+        return r, m, "energía algo baja (" + ", ".join(fallas_energia(m)) + ")"
+    # Ninguna cumple los mínimos: la más cercana (la que menos le falta en el peor de los dos).
+    falta = lambda m: max(UMBRAL_INTELIGIBILIDAD - m["inteligibilidad"], 0) + max(UMBRAL_PARECIDO - m["parecido"], 0)
+    r, m = min(mediciones.items(), key=lambda kv: (falta(kv[1]), -kv[1]["parecido"]))
+    return r, m, "no cumple el mínimo: " + ", ".join(fallas_minimas(m))
 
 
 # ---------------------------------------------------------------- imagen y mezcla
@@ -367,22 +410,41 @@ def producir(enc: dict, referencia: Path, trabajo: Path, tomas: int, notas: list
     voz = {c: texto_para_voz(texto) for c, texto in pantalla.items()}
 
     log(f"1/4 Voz: {len(voz)} bloques × {tomas} tomas con Chatterbox")
-    tomas_por_bloque = generar_tomas(voz, referencia, trabajo / "tomas", tomas)
+    generador = Voz(referencia, trabajo / "tomas")
+    numero = {c: n for n, c in enumerate(voz)}
+    tomas_por_bloque = {c: [generador.toma(c, numero[c], voz[c], k) for k in range(1, tomas + 1)] for c in voz}
     tiempos["voz"] = time.time() - t
 
     t = time.time()
     log("2/4 Midiendo y eligiendo la mejor toma de cada bloque")
     medidor = Medidor(referencia)
-    elegidas, metricas = {}, {}
-    for clave, rutas in tomas_por_bloque.items():
-        mediciones = {r: medidor.medir(r, voz[clave], pantalla[clave]) for r in rutas}
-        ruta, m, nota = elegir(mediciones)
-        elegidas[clave], metricas[clave] = ruta, m
-        log(f"  {clave}: {ruta.stem} · intelig. {m['inteligibilidad']:.0%} · parecido {m['parecido']:.3f} · "
-            f"natural {m['naturalidad']} · tono {m['tono']} st · dinámica {m['dinamica']} dB · {nota}")
-        if nota != "cumple todo":
-            notas.append(f"{clave}: {nota}")
+    mediciones = {c: {r: medidor.medir(r, voz[c], pantalla[c]) for r in rutas} for c, rutas in tomas_por_bloque.items()}
     tiempos["medicion"] = time.time() - t
+
+    # Si la mejor toma de un bloque no llega a los mínimos (inteligibilidad o parecido), se generan tomas extra.
+    for ronda in range(1, MAX_RONDAS_EXTRA + 1):
+        pendientes = [c for c in voz if fallas_minimas(elegir(mediciones[c])[1])]
+        if not pendientes:
+            break
+        t = time.time()
+        log(f"  ronda extra {ronda}: {TOMAS_EXTRA} tomas más de {', '.join(pendientes)}")
+        for c in pendientes:
+            inicio_k = len(mediciones[c]) + 1
+            for k in range(inicio_k, inicio_k + TOMAS_EXTRA):
+                r = generador.toma(c, numero[c], voz[c], k)
+                mediciones[c][r] = medidor.medir(r, voz[c], pantalla[c])
+        tiempos[f"tomas extra {ronda}"] = time.time() - t
+    generador.cerrar()
+
+    elegidas, metricas = {}, {}
+    for clave in voz:
+        ruta, m, nota = elegir(mediciones[clave])
+        elegidas[clave], metricas[clave] = ruta, m
+        log(f"  {clave}: {ruta.stem} de {len(mediciones[clave])} tomas · intelig. {m['inteligibilidad']:.0%} · "
+            f"parecido {m['parecido']:.3f} · natural {m['naturalidad']} · tono {m['tono']} st · "
+            f"dinámica {m['dinamica']} dB · {nota}")
+        if nota != "cumple todo":
+            notas.append(f"{clave}: {nota} (mejor de {len(mediciones[clave])} tomas)")
 
     # Línea de tiempo: intro, un bloque por idea y cierre.
     duraciones = {c: medios.duracion(r) for c, r in elegidas.items()}
@@ -508,11 +570,15 @@ def main() -> int:
     parser.add_argument("--voz", help="Otra voz de referencia (por defecto voz/ref_larga.wav del repo privado)")
     parser.add_argument("--rama", default=RAMA_RESULTADOS, help="Rama del repo privado donde se entregan los resultados")
     parser.add_argument("--tomas", type=int, default=TOMAS)
+    parser.add_argument("--umbral-parecido", type=float, default=None,
+                        help="Parecido mínimo con la voz (por defecto 0,92); útil para pruebas")
     parser.add_argument("--trabajo", help="Carpeta de trabajo (por defecto, una temporal fuera de Git)")
     parser.add_argument("--no-subir", action="store_true", help="No sube nada; deja la entrega en la carpeta de trabajo")
     args = parser.parse_args()
 
     inicio = time.time()
+    if args.umbral_parecido is not None:
+        globals()["UMBRAL_PARECIDO"] = args.umbral_parecido
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     os.environ.setdefault("AGENTE_VIDEO_CHROMIUM", "/opt/pw-browsers/chromium" if Path("/opt/pw-browsers/chromium").exists() else "")
     repo = Path(args.repo_privado).resolve()
