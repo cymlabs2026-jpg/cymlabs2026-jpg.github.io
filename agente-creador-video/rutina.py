@@ -39,6 +39,10 @@ sys.path.insert(0, str(RAIZ / "voz_propia"))
 
 FPS = 30
 TOMAS = 3
+TOMAS_LARGO = 2                      # videos de 5 min o más: 2 tomas por bloque (las rondas extra cubren los que fallen)
+LARGO_DESDE_S = 300
+CRF_FINAL = 23                       # animaciones planas: casi sin diferencia visible frente a 20 y pesa ~40 % menos
+MAX_MB = 95                          # GitHub rechaza archivos de más de 100 MB: por encima de esto se recomprime
 EXAGERACION, CFG = 0.7, 0.3          # opción A, la que eligió el autor
 INTRO_S = 2.5                        # tarjeta de título al inicio
 ENTRADA_VOZ, SALIDA_VOZ = 0.5, 0.7   # respiro antes y después de cada bloque
@@ -389,7 +393,7 @@ def mezclar(animacion: Path, clips: dict[str, Path], inicios: dict[str, float], 
     bloques = [{"inicio": inicios[c], "palabras": tiempos_palabras(w, textos_pantalla[c], whisper)} for c, w in clips.items()]
     ass = generar_ass(bloques, trabajo / "subtitulos.ass", ancho, alto, tamano=tamano, margen_v=margen)
     medios.ffmpeg("-i", str(animacion), "-i", str(audio), "-map", "0:v", "-map", "1:a",
-                  "-vf", f"ass={ass}", "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+                  "-vf", f"ass={ass}", "-c:v", "libx264", "-preset", "medium", "-crf", str(CRF_FINAL), "-pix_fmt", "yuv420p",
                   "-af", f"volume={ganancia:.2f}dB,alimiter=limit=0.84:attack=3:release=60:level=false",
                   "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-t", f"{duracion:.3f}", str(salida))
     return [{"inicio": inicios[c], "fin": inicios[c] + medios.duracion(w), "texto": textos_pantalla[c]} for c, w in clips.items()]
@@ -496,6 +500,24 @@ def producir(enc: dict, referencia: Path, trabajo: Path, tomas: int, notas: list
             "inteligibilidad_min": round(min(m["inteligibilidad"] for m in metricas.values()), 3)}
 
 
+def asegurar_peso(video: Path, notas: list[str]) -> Path:
+    """Si el video pasa de MAX_MB, lo recomprime (solo la imagen; el audio se copia) hasta que quepa en GitHub."""
+    from agente_video import medios
+    for crf in (27, 30, 33):
+        mb = video.stat().st_size / 1_048_576
+        if mb <= MAX_MB:
+            return video
+        salida = video.with_name(f"{video.stem}_crf{crf}.mp4")
+        log(f"  el video pesa {mb:.0f} MB (máximo {MAX_MB}): recomprimiendo con crf {crf}")
+        medios.ffmpeg("-i", str(video), "-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-pix_fmt", "yuv420p",
+                      "-c:a", "copy", "-movflags", "+faststart", str(salida))
+        notas.append(f"recomprimido con crf {crf} porque pesaba {mb:.0f} MB")
+        video = salida
+    if video.stat().st_size / 1_048_576 > MAX_MB:
+        raise RuntimeError(f"el video sigue pesando más de {MAX_MB} MB tras recomprimirlo")
+    return video
+
+
 def verificar(video: Path, srt: Path, lufs: float, duracion: float) -> None:
     """Comprobaciones mínimas antes de entregar."""
     from agente_video import medios
@@ -569,7 +591,8 @@ def main() -> int:
                         help="Clon de cymlabs2026-jpg/superinteligencia-videos")
     parser.add_argument("--voz", help="Otra voz de referencia (por defecto voz/ref_larga.wav del repo privado)")
     parser.add_argument("--rama", default=RAMA_RESULTADOS, help="Rama del repo privado donde se entregan los resultados")
-    parser.add_argument("--tomas", type=int, default=TOMAS)
+    parser.add_argument("--tomas", type=int, default=None,
+                        help=f"Tomas por bloque (por defecto {TOMAS}; {TOMAS_LARGO} en videos de {LARGO_DESDE_S // 60} min o más)")
     parser.add_argument("--umbral-parecido", type=float, default=None,
                         help="Parecido mínimo con la voz (por defecto 0,92); útil para pruebas")
     parser.add_argument("--trabajo", help="Carpeta de trabajo (por defecto, una temporal fuera de Git)")
@@ -600,7 +623,9 @@ def main() -> int:
         if not args.no_subir:
             preparar_repo(repo, args.rama)
         referencia = buscar_referencia(repo, args.voz)
-        r = producir(enc, referencia, trabajo, args.tomas, notas)
+        tomas = args.tomas or (TOMAS_LARGO if enc["duracion_objetivo_seg"] >= LARGO_DESDE_S else TOMAS)
+        r = producir(enc, referencia, trabajo, tomas, notas)
+        r["video"] = asegurar_peso(r["video"], notas)
         listo = {"job_id": job_id, "estado": "ok", "duracion_seg": r["duracion_seg"], "loudness_lufs": r["loudness_lufs"],
                  "bloques": r["bloques"], "parecido_voz_min": r["parecido_voz_min"],
                  "inteligibilidad_min": r["inteligibilidad_min"],

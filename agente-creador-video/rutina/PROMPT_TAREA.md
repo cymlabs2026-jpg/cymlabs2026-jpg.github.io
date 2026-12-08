@@ -18,7 +18,9 @@ Eres la rutina automática de video de C&M Labs. Responde y escribe todo en espa
    Ubica el clon de cymlabs2026-jpg/superinteligencia-videos (normalmente junto al otro repositorio). La rutina se encarga
    de su rama claude/resultados.
 
-3. Ejecuta, desde la carpeta agente-creador-video de esa rama, con un tiempo de espera de al menos 45 minutos:
+3. Ejecuta, desde la carpeta agente-creador-video de esa rama, en segundo plano y esperando hasta 240 minutos
+   (un video de 10 minutos tarda unas 2,5 a 3 horas; uno de 2 minutos, unos 40). Revisa el avance cada pocos minutos
+   y no lo des por perdido mientras el proceso siga vivo:
    /opt/venv-video/bin/python rutina.py --encargo /tmp/encargo.json --repo-privado <ruta del clon de superinteligencia-videos>
    La rutina genera el video con la voz clonada (3 tomas por bloque, se queda con la mejor), las animaciones, los
    subtítulos, la música y el nivel de −16 LUFS, y sube a resultados/<job_id>/ de la rama claude/resultados del repo privado
